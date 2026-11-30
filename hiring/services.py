@@ -469,6 +469,32 @@ def _take_typed(followup, user, due, other):
         )
 
 
+def _next_record(due, intention, other, tbd):
+    """The next-call fields a CallLog keeps."""
+    if tbd or not due:
+        return dict(
+            next_due=None, next_intention="", next_intention_other="", next_tbd=tbd
+        )
+    return dict(
+        next_due=skip_sunday(due),
+        next_intention=intention,
+        next_intention_other=other if intention == FollowUp.Purpose.OTHER else "",
+        next_tbd=False,
+    )
+
+
+def next_call_is_live(log):
+    """Whether changing the next call on `log` may still change what the candidate
+    has waiting. A closed follow-up, or one a later call took over, may not."""
+    later = CallLog.objects.filter(person_id=log.person_id, called_at__gt=log.called_at)
+    opened = log.opened_followup
+    if opened and opened.status == FollowUp.Status.PENDING:
+        return not later.filter(opened_followup=opened).exists()
+    if opened and not (opened.status == FollowUp.Status.CANCELLED and log.next_tbd):
+        return False
+    return not later.filter(not_a_call=False).exists()
+
+
 def log_call(
     followup,
     outcome,
@@ -511,6 +537,7 @@ def log_call(
             discussed=discuss,
             mini_whereabout=mini_whereabout,
             major_whereabout=major_whereabout,
+            **_next_record(next_due, intention, intention_other, tbd=not next_due),
         )
         if current:
             current.status = FollowUp.Status.COMPLETED
@@ -554,16 +581,8 @@ class StaleCall(FollowUpError):
 
 
 def _change_next(call, user, due, purpose, other):
-    """Move the follow-up this call opened, if it is still waiting."""
-    nxt = (
-        FollowUp.objects.select_for_update().get(pk=call.opened_followup_id)
-        if call.opened_followup_id
-        else None
-    )
-    if not nxt or nxt.status != FollowUp.Status.PENDING:
-        raise FollowUpError(
-            "The next follow-up was already closed, so it can't change."
-        )
+    """Move the follow-up this call opened, which is still waiting."""
+    nxt = FollowUp.objects.select_for_update().get(pk=call.opened_followup_id)
     if due is None:  # TBD: no date yet, so no follow-up waits
         nxt.status = FollowUp.Status.CANCELLED
     elif (nxt.due, nxt.purpose, nxt.purpose_other) == (due, purpose, other):
@@ -587,8 +606,49 @@ def _change_next(call, user, due, purpose, other):
         )
 
 
-def edit_call_log(log, user, version, next_due=None, intention=None, **fields):
-    """Correct a logged call. The follow-up it completed or opened is not touched.
+def _apply_next(call, user, date_changed):
+    """Carry a changed next call over to the candidate's follow-up."""
+    opened = (
+        FollowUp.objects.select_for_update().get(pk=call.opened_followup_id)
+        if call.opened_followup_id
+        else None
+    )
+    pending = opened and opened.status == FollowUp.Status.PENDING
+    if call.next_tbd:
+        if pending:
+            _change_next(call, user, None, "", "")
+        return
+    # An untouched date leaves a follow-up that was rescheduled where it is.
+    due = call.next_due if date_changed or not pending else opened.due
+    if date_changed or not pending:
+        if timezone.localtime(due).date() < timezone.localdate():
+            raise FollowUpError("The next follow-up can't be before today.")
+    if pending:
+        _change_next(call, user, due, call.next_intention, call.next_intention_other)
+        return
+    # a TBD call that now has a date
+    after = call.followup or SimpleNamespace(
+        person=call.person, requisition=None, owner=call.caller
+    )
+    if FollowUp.objects.filter(
+        person=call.person,
+        purpose=call.next_intention,
+        status=FollowUp.Status.PENDING,
+    ).exists():
+        raise FollowUpError(
+            "That candidate already has a pending follow-up with that intention."
+        )
+    call.opened_followup = _open(
+        after, call.next_intention, due, call.next_intention_other
+    )
+    call.save(update_fields=["opened_followup"])
+
+
+def edit_call_log(
+    log, user, version, next_due=None, intention=None, tbd=False, **fields
+):
+    """Correct a logged call. A changed next call is saved on the record, and moves
+    the candidate's follow-up only while that is still this call's to change.
     Newly sending it on (discuss, department change, a whereabout) tells the
     caller's supervisor, as logging it would."""
     mini, major = fields["mini_whereabout"], fields["major_whereabout"]
@@ -613,28 +673,23 @@ def edit_call_log(log, user, version, next_due=None, intention=None, **fields):
         current.department_changed = fields["department_changed"]
         current.discussed = fields["discuss"]
         current.mini_whereabout, current.major_whereabout = mini, major
+        changed = date_changed = False
+        if tbd or next_due:
+            record = _next_record(
+                next_due, intention, fields.get("intention_other", ""), tbd
+            )
+            changed = any(getattr(current, k) != v for k, v in record.items())
+            date_changed = record["next_due"] != current.next_due
+        # Judged against the record as it was: a TBD one may still open a follow-up.
+        live = changed and next_call_is_live(current)
+        if changed:
+            for key, value in record.items():
+                setattr(current, key, value)
         current.version += 1
         current.save()
-        opened = current.opened_followup
-        if intention and opened and opened.status != FollowUp.Status.CANCELLED:
-            _change_next(current, user, next_due, intention, fields["intention_other"])
-        elif intention and next_due:  # a TBD call that now has a date
-            after = current.followup or SimpleNamespace(
-                person=current.person, requisition=None, owner=current.caller
-            )
-            if FollowUp.objects.filter(
-                person=current.person,
-                purpose=intention,
-                status=FollowUp.Status.PENDING,
-            ).exists():
-                raise FollowUpError(
-                    "That candidate already has a pending follow-up "
-                    "with that intention."
-                )
-            current.opened_followup = _open(
-                after, intention, next_due, fields["intention_other"]
-            )
-            current.save(update_fields=["opened_followup"])
+        current.record_only = changed and not live
+        if live:
+            _apply_next(current, user, date_changed)
         if boss:
             notify(
                 boss,

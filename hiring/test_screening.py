@@ -1,7 +1,9 @@
 from datetime import timedelta
+from importlib import import_module
 from io import BytesIO
 
 import pytest
+from django.apps import apps
 from django.urls import reverse
 from django.utils import timezone
 from openpyxl import load_workbook
@@ -13,7 +15,7 @@ from notifications.models import Notification
 from people.models import Person
 
 from .models import LEGACY_REQUISITION, CallLog, FollowUp, Requisition
-from .services import FollowUpError, log_call, source_number
+from .services import FollowUpError, log_call, reschedule, source_number
 
 pytestmark = pytest.mark.django_db
 
@@ -831,76 +833,134 @@ def test_unassigned_filter_and_summary_do_not_count_it_as_a_person(
     )
 
 
+def _logged(caller, followup, days, intention="call"):
+    due = timezone.now() + timedelta(days=days)
+    return log_call(
+        followup,
+        user=caller,
+        outcome="reg_touch",
+        next_due=due,
+        intention=intention,
+    )
+
+
+def _edit(client, log, **data):
+    log.refresh_from_db()
+    base = {"outcome": "reg_touch", "call_type": "outbound", "version": log.version}
+    url = reverse("hiring:call_log_edit", args=[log.pk])
+    return client.post(url, {**base, **data}, follow=True)
+
+
+def _day(value):
+    return timezone.localtime(value).date().isoformat()
+
+
+def _future(days):
+    return skip_sunday(timezone.localdate() + timedelta(days=days)).isoformat()
+
+
 def test_editing_a_call_moves_the_next_follow_up_it_opened_while_pending(
     client, senken, todo, caller
 ):
-    log_call(
-        todo,
+    log = _logged(caller, todo, 1)
+    nxt = log.opened_followup
+    day = _future(9)
+    _edit(client, log, next_due=day, intention="update")
+    nxt.refresh_from_db(), log.refresh_from_db()
+    assert (nxt.purpose, _day(nxt.due)) == ("update", day)
+    assert (log.next_intention, _day(log.next_due)) == ("update", day)
+
+
+def test_a_call_keeps_what_was_typed_after_later_calls(client, senken, todo, caller):
+    first = _logged(caller, todo, 7)
+    typed = _day(first.next_due)
+    second = _logged(caller, first.opened_followup, 20)
+    url = reverse("hiring:call_log_edit", args=[first.pk])
+    page = client.get(url).content.decode()
+    assert f'value="{typed}"' in page and "corrects this record only" in page
+    # saving without touching the date changes no follow-up
+    waiting = list(FollowUp.objects.values_list("pk", "due", "status", "purpose"))
+    _edit(client, first, notes="x", next_due=typed, intention="call")
+    # correcting it changes the record alone
+    day = _future(30)
+    done = _edit(client, first, next_due=day, intention="update")
+    assert "follow-ups were not changed" in done.content.decode()
+    first.refresh_from_db()
+    assert (_day(first.next_due), first.next_intention) == (day, "update")
+    assert list(FollowUp.objects.values_list("pk", "due", "status", "purpose")) == (
+        waiting
+    )
+    assert second.next_due
+
+
+def test_an_older_call_does_not_move_a_follow_up_a_later_call_took_over(
+    client, senken, todo, caller
+):
+    first = _logged(caller, todo, 7)
+    # an incoming call reuses the same pending follow-up with its own date
+    second = log_call(
+        None,
         user=caller,
+        person=first.person,
         outcome="reg_touch",
-        next_due=tomorrow(),
+        next_due=timezone.now() + timedelta(days=14),
         intention="call",
     )
-    log = CallLog.objects.get()
-    nxt = log.opened_followup
-    assert nxt and nxt.status == "pending"
-    url = reverse("hiring:call_log_edit", args=[log.pk])
-    assert b"next_due" in client.get(url).content
-    day = skip_sunday(timezone.localdate() + timedelta(days=9)).isoformat()
-    data = {
-        "outcome": "reg_touch",
-        "call_type": "outbound",
-        "version": log.version,
-        "next_due": day,
-        "intention": "update",
-    }
-    assert client.post(url, data).status_code == 302
-    nxt.refresh_from_db()
-    assert (
-        nxt.purpose == "update"
-        and timezone.localtime(nxt.due).date().isoformat() >= day
-    )
-    # once that follow-up is closed the fields go and the call still saves
-    FollowUp.objects.filter(pk=nxt.pk).update(status="completed")
-    page = client.get(url)
-    assert b'name="next_due"' not in page.content
-    nxt.refresh_from_db()
-    shown = f"{timezone.localtime(nxt.due):%d/%m/%Y}, completed"
-    assert f"Next follow-up: {shown}" in page.content.decode()
-    log.refresh_from_db()
-    data.pop("next_due"), data.pop("intention")
-    data["version"] = log.version
-    assert client.post(url, data).status_code == 302
+    assert second.opened_followup == first.opened_followup
+    first.refresh_from_db()
+    assert _day(first.next_due) != _day(second.next_due)
+    due = FollowUp.objects.get(pk=second.opened_followup_id).due
+    _edit(client, first, next_due=_future(30), intention="call")
+    assert FollowUp.objects.get(pk=second.opened_followup_id).due == due
 
 
 def test_editing_a_call_keeps_an_overdue_next_follow_up_date(
     client, senken, todo, caller
 ):
-    log_call(
-        todo, user=caller, outcome="reg_touch", next_due=tomorrow(), intention="call"
-    )
-    log = CallLog.objects.get()
+    log = _logged(caller, todo, 1)
     old = timezone.now() - timedelta(days=10)
+    CallLog.objects.filter(pk=log.pk).update(
+        next_due=old, called_at=old - timedelta(days=1)
+    )
     FollowUp.objects.filter(pk=log.opened_followup_id).update(due=old)
-    day = timezone.localtime(old).date()
+    day = _day(old)
     url = reverse("hiring:call_log_edit", args=[log.pk])
     # the picker blanks a value below `min`, so `min` must reach back to it
     assert f'value="{day}" min="{day}"' in client.get(url).content.decode()
-    data = {
-        "outcome": "reg_touch",
-        "notes": "note only",
-        "call_type": "outbound",
-        "version": log.version,
-        "next_due": day.isoformat(),
-        "intention": "call",
-    }
-    # a different past date is still refused
-    earlier = (day - timedelta(days=1)).isoformat()
-    assert client.post(url, {**data, "next_due": earlier}).status_code == 200
-    assert client.post(url, data).status_code == 302
+    # a different past date would move the live follow-up into the past
+    earlier = (timezone.localtime(old).date() - timedelta(days=1)).isoformat()
+    refused = _edit(client, log, next_due=earlier, intention="call")
+    assert "be before" in refused.content.decode()
+    _edit(client, log, notes="note only", next_due=day, intention="call")
     log.refresh_from_db()
-    assert log.notes == "note only"
+    assert (log.notes, log.next_due) == ("note only", old)
     assert log.opened_followup.due == old
+
+
+def test_a_call_with_nothing_recorded_can_still_be_edited(client, senken, todo, caller):
+    log = _logged(caller, todo, 1)
+    CallLog.objects.filter(pk=log.pk).update(
+        next_due=None, next_intention="", opened_followup=None
+    )
+    _edit(client, log, notes="old one")
+    log.refresh_from_db()
+    assert (log.notes, log.next_due, log.next_tbd) == ("old one", None, False)
+
+
+def test_backfill_recovers_the_date_typed_before_a_reschedule(senken, todo, caller):
+    log = _logged(caller, todo, 7)
+    typed = log.next_due
+    reschedule(log.opened_followup, timezone.now() + timedelta(days=40), "other")
+    nxt = FollowUp.objects.get(pk=log.opened_followup_id)
+    # history written seconds apart in real life
+    nxt.history.filter(history_id=nxt.history.latest().history_id).update(
+        history_date=timezone.now() + timedelta(hours=1)
+    )
+    CallLog.objects.update(next_due=None, next_intention="")
+    migration = import_module("hiring.migrations.0024_backfill_calllog_next_call")
+    migration.backfill(apps, None)
+    log.refresh_from_db()
+    assert (log.next_due, log.next_intention) == (typed, "call")
 
 
 def test_editing_a_call_to_tbd_cancels_the_next_follow_up_it_opened(

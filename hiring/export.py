@@ -187,6 +187,8 @@ def followups_workbook(followups):
                     "Discuss with manager",
                     "Mini whereabout",
                     "Major whereabout",
+                    "Next follow-up",
+                    "Next intention",
                 ),
                 [
                     (
@@ -202,6 +204,8 @@ def followups_workbook(followups):
                         c.discussed,
                         whereabouts.summary(c.mini_whereabout),
                         whereabouts.summary(c.major_whereabout),
+                        c.next_due and timezone.localtime(c.next_due).date(),
+                        c.next_label,
                     )
                     for c in CallLog.objects.filter(person_id__in=people)
                     .exclude(not_a_call=True)
@@ -231,6 +235,8 @@ def call_logs_workbook(logs, start=None, end=None):
                     "Discuss with manager",
                     "Mini whereabout",
                     "Major whereabout",
+                    "Next follow-up",
+                    "Next intention",
                 ),
                 [
                     (
@@ -247,6 +253,8 @@ def call_logs_workbook(logs, start=None, end=None):
                         c.discussed,
                         whereabouts.summary(c.mini_whereabout),
                         whereabouts.summary(c.major_whereabout),
+                        c.next_due and timezone.localtime(c.next_due).date(),
+                        c.next_label,
                     )
                     for c in logs
                 ],
