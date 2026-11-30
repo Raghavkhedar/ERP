@@ -370,6 +370,8 @@ class CallLogEditForm(CallForm):
     intention show while the follow-up this call opened is still pending, or when it
     opened none (TBD), where a date now opens one. Once it closed they are hidden."""
 
+    current_due = None  # the pending follow-up's date: may stay as it is, even past
+
     version = forms.IntegerField(widget=forms.HiddenInput, required=False)
 
     def __init__(self, *args, log, followup=None, open_next=False, **kwargs):
@@ -395,7 +397,13 @@ class CallLogEditForm(CallForm):
             **kwargs,
         )
         if followup:
-            self.fields["next_due"].initial = timezone.localtime(followup.due).date()
+            self.current_due = followup.due
+            day = timezone.localtime(followup.due).date()
+            self.fields["next_due"].initial = day
+            # the date picker shows nothing for a value below `min`
+            self.fields["next_due"].widget.attrs["min"] = min(
+                day, timezone.localdate()
+            ).isoformat()
             self.fields["intention"].initial = followup.purpose
             self.fields["intention_other"].initial = followup.purpose_other
         elif open_next:
@@ -403,6 +411,13 @@ class CallLogEditForm(CallForm):
         else:
             for name in ("next_due", "intention", "intention_other", "tbd"):
                 del self.fields[name]
+
+    def clean_next_due(self):
+        day = self.cleaned_data["next_due"]
+        due = self.current_due
+        if due and not self.data.get("tbd") and day == timezone.localtime(due).date():
+            return due  # unchanged
+        return super().clean_next_due()
 
 
 class IncomingCallForm(CallForm):

@@ -864,10 +864,43 @@ def test_editing_a_call_moves_the_next_follow_up_it_opened_while_pending(
     FollowUp.objects.filter(pk=nxt.pk).update(status="completed")
     page = client.get(url)
     assert b'name="next_due"' not in page.content
+    nxt.refresh_from_db()
+    shown = f"{timezone.localtime(nxt.due):%d/%m/%Y}, completed"
+    assert f"Next follow-up: {shown}" in page.content.decode()
     log.refresh_from_db()
     data.pop("next_due"), data.pop("intention")
     data["version"] = log.version
     assert client.post(url, data).status_code == 302
+
+
+def test_editing_a_call_keeps_an_overdue_next_follow_up_date(
+    client, senken, todo, caller
+):
+    log_call(
+        todo, user=caller, outcome="reg_touch", next_due=tomorrow(), intention="call"
+    )
+    log = CallLog.objects.get()
+    old = timezone.now() - timedelta(days=10)
+    FollowUp.objects.filter(pk=log.opened_followup_id).update(due=old)
+    day = timezone.localtime(old).date()
+    url = reverse("hiring:call_log_edit", args=[log.pk])
+    # the picker blanks a value below `min`, so `min` must reach back to it
+    assert f'value="{day}" min="{day}"' in client.get(url).content.decode()
+    data = {
+        "outcome": "reg_touch",
+        "notes": "note only",
+        "call_type": "outbound",
+        "version": log.version,
+        "next_due": day.isoformat(),
+        "intention": "call",
+    }
+    # a different past date is still refused
+    earlier = (day - timedelta(days=1)).isoformat()
+    assert client.post(url, {**data, "next_due": earlier}).status_code == 200
+    assert client.post(url, data).status_code == 302
+    log.refresh_from_db()
+    assert log.notes == "note only"
+    assert log.opened_followup.due == old
 
 
 def test_editing_a_call_to_tbd_cancels_the_next_follow_up_it_opened(

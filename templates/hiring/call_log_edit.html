@@ -6,5 +6,8 @@
 
 {% block page %}
   <p class="text-sm text-gray-500">{{ log.person.name }}, {{ log.person.phone }} · called {{ log.called_at|date:"d/m/Y H:i" }} by {{ log.caller.get_full_name|default:log.caller.get_username }}</p>
+  {% if not call_form.next_due %}{% with nxt=log.opened_followup %}
+    <p class="mt-1 text-sm text-gray-500">Next follow-up: {{ nxt.due|date:"d/m/Y" }}, {{ nxt.get_status_display|lower }}. It can no longer be changed here.</p>
+  {% endwith %}{% endif %}
   {% include "hiring/_call_form.html" with action=call_action %}
 {% endblock %}
