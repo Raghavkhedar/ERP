@@ -43,7 +43,13 @@
     </header>
 
     {% if form.errors %}
-      <p class="rounded-lg border border-ink bg-pop p-3 text-sm font-medium" role="alert">Some answers need fixing. They are marked below.</p>
+      <div class="rounded-lg border border-ink bg-pop p-3 text-sm shadow-md" role="alert">
+        <p class="font-medium">Nothing was saved. Fix these, then save again (pick any image or resume again too):</p>
+        <ul class="mt-1 list-disc pl-5">
+          {% for field in form %}{% if field.errors %}<li>{{ field.label }}</li>{% endif %}{% endfor %}
+          {% for key, group in form.groups.items %}{% if key == form.profile %}{% for field in group %}{% if field.errors %}<li>{{ field.label }}</li>{% endif %}{% endfor %}{% endif %}{% endfor %}
+        </ul>
+      </div>
     {% endif %}
 
     <section class="rounded-xl border border-ink bg-surface p-5 shadow-xl">

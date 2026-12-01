@@ -335,6 +335,14 @@ def record(request, pk):
     return _page(request, form, person, followup.due, tables)
 
 
+def _unasked(saved, form):
+    """Saved answers this form had no field for (imported ones, or another
+    department's questions): an edit must not wipe them."""
+    group = form.groups.get(form.profile)
+    asked = {*form.fields, "assessor_id", *TABLES, *(group.fields if group else ())}
+    return {k: v for k, v in saved.items() if k not in asked}
+
+
 @filed_section
 def review(request, pk, from_selecting=False):
     """Open a filed interview: edit it, and (for those allowed) fill the HR form.
@@ -409,7 +417,7 @@ def review(request, pk, from_selecting=False):
             interview.questions,
             interview.notes,
             profile=form.profile,
-            answers={**form.answers(), **tables},
+            answers={**_unasked(interview.answers, form), **form.answers(), **tables},
         )
         _files(request, interview)
         messages.success(request, "Interview updated.")

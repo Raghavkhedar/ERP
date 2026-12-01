@@ -691,3 +691,29 @@ def test_narrow_search_finds_the_extra_numbers():
 
     q = narrow(FollowUp.objects.all(), {"q": "8285424619"})
     assert "alternate_phone" in str(q.query) and "phone_4" in str(q.query)
+
+
+def test_editing_keeps_the_answers_the_form_did_not_ask(
+    client, booked, caller, django_user_model
+):
+    client.post(
+        reverse("hiring:interview", args=[booked.pk]), {**FORM, "assessor": caller.pk}
+    )
+    interview = Interview.objects.get()
+    # an imported answer with no field, and one from another department's questions
+    interview.answers.update(old_import_note="keep me", trade="Both", roommate="Ravi")
+    interview.save()
+    client.post(
+        reverse("hiring:interview_edit", args=[interview.pk]),
+        {**FORM, "assessor": caller.pk, "which": "interview", "roommate": ""},
+    )
+    interview.refresh_from_db()
+    assert interview.answers["old_import_note"] == "keep me"
+    assert interview.answers["trade"] == "Both"
+    assert "roommate" not in interview.answers  # cleared on purpose, so gone
+
+
+def test_a_refused_form_says_nothing_was_saved_and_what_to_fix(client, booked):
+    r = client.post(reverse("hiring:interview", args=[booked.pk]), {"department": "bo"})
+    page = r.content.decode()
+    assert "Nothing was saved" in page and "<li>Permanent address</li>" in page
