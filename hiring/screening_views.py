@@ -42,6 +42,7 @@ from .services import (
     edit_call_log,
     extra_phones,
     log_call,
+    next_call_is_live,
     reassign,
     reschedule,
     schedule_call,
@@ -473,24 +474,18 @@ def call_log_edit(request, pk):
     log = get_object_or_404(_log_base(request), pk=pk)
     if not (_can_reassign(request.user) or log.caller_id == request.user.pk):
         raise PermissionDenied
-    nxt = log.opened_followup
-    nxt = nxt if nxt and nxt.status == FollowUp.Status.PENDING else None
-    form = CallLogEditForm(
-        request.POST or None,
-        log=log,
-        followup=nxt,
-        open_next=not log.opened_followup
-        or log.opened_followup.status == FollowUp.Status.CANCELLED,
-    )
+    live = next_call_is_live(log)
+    form = CallLogEditForm(request.POST or None, log=log, live=live)
     if request.method == "POST" and form.is_valid():
         d = form.cleaned_data
         try:
-            edit_call_log(
+            saved = edit_call_log(
                 log,
                 request.user,
                 d["version"],
                 next_due=d.get("next_due"),
                 intention=d.get("intention"),
+                tbd=d["tbd"],
                 intention_other=(d.get("intention_other") or "").strip(),
                 outcome=d["outcome"],
                 notes=d["notes"],
@@ -507,15 +502,24 @@ def call_log_edit(request, pk):
         except StaleCall as e:
             messages.error(request, str(e))
             return redirect("hiring:call_log_edit", pk=pk)
-        except FollowUpError as e:  # the next follow-up closed since the form opened
+        except FollowUpError as e:  # clashes with the candidate's other follow-ups
             form.add_error(None, str(e))
         else:
-            messages.success(request, "Call updated.")
+            note = " The candidate's follow-ups were not changed."
+            messages.success(
+                request, "Call updated." + (note if saved.record_only else "")
+            )
             return redirect("hiring:call_logs")
     return render(
         request,
         "hiring/call_log_edit.html",
-        {"call_form": form, "call_action": request.path, "log": log, "editing": True},
+        {
+            "call_form": form,
+            "call_action": request.path,
+            "log": log,
+            "live": live,
+            "editing": True,
+        },
     )
 
 

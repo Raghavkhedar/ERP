@@ -377,6 +377,14 @@ class CallLog(models.Model):
         on_delete=models.SET_NULL,
         related_name="+",
     )
+    # What the caller wrote about the next call. A record of this call: later
+    # calls and reschedules move the follow-up, never these.
+    next_due = models.DateTimeField(null=True, blank=True)
+    next_intention = models.CharField(
+        max_length=20, choices=FollowUp.Purpose, blank=True
+    )
+    next_intention_other = models.CharField(max_length=200, blank=True)
+    next_tbd = models.BooleanField(default=False)
 
     history = HistoricalRecords()
 
@@ -385,6 +393,12 @@ class CallLog(models.Model):
 
     def __str__(self):
         return f"{self.get_outcome_display()} {self.person}"
+
+    @property
+    def next_label(self):
+        if self.next_tbd:
+            return "TBD"
+        return self.next_intention_other or self.get_next_intention_display()
 
 
 class Interview(models.Model):

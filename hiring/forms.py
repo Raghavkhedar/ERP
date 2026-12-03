@@ -232,6 +232,7 @@ def _when(label, **kw):
 
 
 class CallForm(forms.Form):
+    next_required = True
     outcome = forms.ChoiceField(
         label="Tagging", choices=CallLog.Outcome.choices, widget=forms.RadioSelect
     )
@@ -320,13 +321,9 @@ class CallForm(forms.Form):
         data = super().clean()
         if data.get("tbd"):
             data["next_due"], data["intention"] = None, FollowUp.Purpose.CALL
-        else:
+        elif self.next_required or data.get("next_due") or data.get("intention"):
             for name in ("next_due", "intention"):
-                if (
-                    name in self.fields
-                    and not data.get(name)
-                    and name not in self.errors
-                ):
+                if not data.get(name) and name not in self.errors:
                     self.add_error(name, "This field is required.")
         for flag, text, message in (
             (
@@ -366,13 +363,13 @@ class CallForm(forms.Form):
 
 
 class CallLogEditForm(CallForm):
-    """Fix a call after it was logged: the same questions. The next call date and
-    intention show while the follow-up this call opened is still pending, or when it
-    opened none (TBD), where a date now opens one. Once it closed they are hidden."""
+    """Fix a call after it was logged: the same questions, filled with what this call
+    recorded. `live` says a change still reaches the candidate's follow-up, so a new
+    date must not be in the past; otherwise it only corrects the record."""
 
     version = forms.IntegerField(widget=forms.HiddenInput, required=False)
 
-    def __init__(self, *args, log, followup=None, open_next=False, **kwargs):
+    def __init__(self, *args, log, live, **kwargs):
         kwargs.setdefault(
             "initial",
             dict(
@@ -394,15 +391,37 @@ class CallLogEditForm(CallForm):
             major_initial=log.major_whereabout,
             **kwargs,
         )
-        if followup:
-            self.fields["next_due"].initial = timezone.localtime(followup.due).date()
-            self.fields["intention"].initial = followup.purpose
-            self.fields["intention_other"].initial = followup.purpose_other
-        elif open_next:
-            self.fields["tbd"].initial = True
-        else:
-            for name in ("next_due", "intention", "intention_other", "tbd"):
-                del self.fields[name]
+        self.recorded = log.next_due
+        # calls from before the record was kept may have nothing to show
+        self.next_required = bool(log.next_due or log.next_tbd)
+        day = log.next_due and timezone.localtime(log.next_due).date()
+        self.fields["next_due"].initial = day
+        self.fields["intention"].initial = log.next_intention
+        self.fields["intention"].choices = [
+            ("", "---------"),
+            *self.fields["intention"].choices,
+        ]
+        self.fields["intention_other"].initial = log.next_intention_other
+        self.fields["tbd"].initial = log.next_tbd
+        self.earliest = (
+            timezone.localdate() if live else timezone.localdate(log.called_at)
+        )
+        # the date picker shows nothing for a value below `min`
+        self.fields["next_due"].widget.attrs["min"] = min(
+            day or self.earliest, self.earliest
+        ).isoformat()
+
+    def clean_next_due(self):
+        day = self.cleaned_data["next_due"]
+        if not day or self.data.get("tbd"):
+            return None
+        if self.recorded and day == timezone.localtime(self.recorded).date():
+            return self.recorded  # unchanged
+        if day < self.earliest:
+            raise forms.ValidationError(
+                f"The next follow-up can't be before {self.earliest:%d/%m/%Y}."
+            )
+        return day_start(no_sunday(day))
 
 
 class IncomingCallForm(CallForm):
