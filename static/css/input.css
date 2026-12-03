@@ -471,6 +471,7 @@ html.doors-shut .doors {
 /* flatpickr date fields: the shown text field fills its box like the date input it replaced. */
 .fields .dp { width: 100%; }
 .flatpickr-calendar {
+  z-index: 50;
   border: 2px solid var(--color-ink);
   border-radius: var(--radius-lg);
   box-shadow: 4px 4px 0 var(--color-ink);
